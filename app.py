@@ -337,8 +337,19 @@ TOKEN_TTL_SECONDS = 30 * 24 * 3600
 
 _secret_from_env = os.environ.get("NEXUZ_SECRET", "").strip()
 if not _secret_from_env:
-    _secret_from_env = secrets.token_hex(32)
-    print("⚠️  NEXUZ_SECRET environment variable එක සකසා නැත. තාවකාලික key එකක් භාවිතා වේ - server restart වූ විට සියලු login tokens අවලංගු වේ. (Production/Vercel වලදී අනිවාර්යයෙන් සකසන්න)")
+    # Vercel වැනි serverless වලදී සෑම instance එකකටම අහඹු key එකක් හැදුණොත්, එක instance එකක නිකුත් කළ login token එක
+    # තවත් instance එකකින් වලංගු නොවී "login වෙද්දි අවුල්" (නැවත නැවත logout වීම) ඇති වේ.
+    # ඒ නිසා ඔබ දැනටමත් Vercel secrets වල දමා ඇති රහස් වලින් (Firebase credentials / API keys) සෑම instance එකකටම එකම අගය ලැබෙන ලෙස ව්‍යුත්පන්න කරයි.
+    _seed_parts = [os.environ.get(_n, "") for _n in (
+        "FIREBASE_CREDENTIALS_JSON", "GEMINI_API_KEY", "GEMINI_API_KEY_1", "GROQ_API_KEY", "GROQ_API_KEY_1",
+        "TAVILY_API_KEY", "TAVILY_API_KEY_1", "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1")]
+    _seed = "|".join(p for p in _seed_parts if p)
+    if _seed:
+        _secret_from_env = hashlib.sha256(("nexuz-auth-v1|" + _seed).encode("utf-8")).hexdigest()
+        print("ℹ️  NEXUZ_SECRET සකසා නැත - දැනට ඇති secrets වලින් ස්ථාවර auth key එකක් ව්‍යුත්පන්න කළා. (වඩා හොඳ ආරක්ෂාවට NEXUZ_SECRET එකක් සකසන්න)")
+    else:
+        _secret_from_env = secrets.token_hex(32)
+        print("⚠️  NEXUZ_SECRET environment variable එක සකසා නැත. තාවකාලික key එකක් භාවිතා වේ - server restart වූ විට සියලු login tokens අවලංගු වේ. (Production/Vercel වලදී අනිවාර්යයෙන් සකසන්න)")
 AUTH_SECRET = _secret_from_env.encode("utf-8")
 
 def hash_password(password: str) -> str:
@@ -852,6 +863,75 @@ async def web_search(query: str) -> str:
 
 # ================= AI MODEL PROVIDERS & FALLBACK =================
 
+# ================= AI MODEL CATALOGUE (වැඩ කරන model නම් - 2026 නොවැම්බර් docs අනුව) =================
+# එක් model එකක් provider විසින් ඉවත් කළහොත් (404 / "model not found") එය පැය 1ක් මුළුල්ලේ නැවත උත්සාහ නොකර ඊළඟ model එකට යයි.
+# පරණ model නම් ලැයිස්තුවේ අගට තබා ඇත (කිසිවක් ඉවත් කර නැත) - ඒවා තවමත් ඇත්නම් අවසන් විකල්පයක් ලෙස භාවිතා වේ.
+_DEAD_MODELS = {}
+DEAD_MODEL_TTL = 3600
+
+def _model_dead(provider: str, model: str) -> bool:
+    ts = _DEAD_MODELS.get(f"{provider}:{model}")
+    return bool(ts and time.time() - ts < DEAD_MODEL_TTL)
+
+def _mark_model_dead(provider: str, model: str):
+    _DEAD_MODELS[f"{provider}:{model}"] = time.time()
+
+def _is_missing_model_error(text) -> bool:
+    t = str(text).lower()
+    return any(w in t for w in ("not_found", "not found", "404", "does not exist", "decommission", "was removed", "has been shut down",
+                                "no longer available", "model_not_found", "model_not_available", "unknown model", "invalid model",
+                                "is not found for api version", "non-serverless", "dedicated endpoint"))
+
+def _is_quota_error(text) -> bool:
+    t = str(text).lower()
+    return any(w in t for w in ("429", "resource_exhausted", "quota", "rate limit", "rate_limit", "too many requests"))
+
+GEMINI_MODELS_FAST = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-flash-lite-latest",
+                      "gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+GEMINI_MODELS_NORMAL = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest",
+                        "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite",
+                        "gemini-2.5-pro", "gemini-1.5-pro"]
+GEMINI_MODELS_COMPLEX = ["gemini-3.8-flash", "gemini-3.1-pro-preview", "gemini-pro-latest", "gemini-3.5-flash",
+                         "gemini-2.5-pro", "gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-1.5-pro"]
+_GEMINI_DISCOVERED = []
+
+def _gemini_config_variants(model: str, system_instruction: str, complex_query: bool):
+    # Gemini 3.x: temperature/top_p/top_k deprecated, thinking_level (low/medium/high) භාවිතා වේ ("minimal" 3.8 වල error එකක්).
+    # එබැවින් පළමුව නවතම වෙනස්කම් සමඟ, අසාර්ථක වුවහොත් සරලම config එකෙන් උත්සාහ කරයි.
+    base = {"system_instruction": system_instruction}
+    modern = model.startswith("gemini-3") or "latest" in model
+    variants = []
+    if modern:
+        if not complex_query:
+            variants.append({**base, "thinking_config": {"thinking_level": "low"}})   # වේගවත් පිළිතුරු
+        variants.append(dict(base))
+    else:
+        variants.append({**base, "temperature": 0.7})
+        variants.append(dict(base))
+    return variants
+
+def _gemini_discover_models(client):
+    # සියලු candidate models නැති වී ඇත්නම්, ගිණුමට සැබෑවටම ඇති Gemini text models Google ගෙන්ම විමසයි.
+    names = []
+    try:
+        for m in client.models.list():
+            n = str(getattr(m, "name", "") or "").replace("models/", "")
+            actions = getattr(m, "supported_actions", None) or []
+            if not n.startswith("gemini") or (actions and "generateContent" not in actions):
+                continue
+            if any(x in n for x in ("image", "tts", "live", "audio", "embed", "omni", "transcribe", "computer", "robotics", "vision")):
+                continue
+            names.append(n)
+    except Exception as e:
+        log_system_error(f"Gemini model discovery failed: {e}", "Gemini")
+        return []
+    def score(n):
+        ver = re.findall(r"\d+(?:\.\d+)?", n)
+        v = float(ver[0]) if ver else 0.0
+        kind = 2 if "flash" in n and "lite" not in n else (1 if "lite" in n else 0)
+        return (-v, -kind, n)
+    return sorted(set(names), key=score)[:6]
+
 def call_gemini(prompt_content: str, custom_system_instruction: str) -> str:
     valid_keys = [k.strip() for k in GEMINI_KEYS if k and k.strip()]
     if not valid_keys:
@@ -862,182 +942,280 @@ def call_gemini(prompt_content: str, custom_system_instruction: str) -> str:
     for marker in ("Current User Question:", "Live User Query:"):
         if marker in question:
             question = question.split(marker)[-1]
+    live_query = "Live User Query:" in prompt_content
     q_lower = question.lower()
-    is_complex = any(kw in q_lower for kw in ["code", "python", "programming", "analyze", "explain deeply", "math", "equation", "ගණිතය", "කෝඩ්", "විස්තර කරන්න"])
+    is_complex = (not live_query) and any(kw in q_lower for kw in ["code", "python", "programming", "analyze", "explain deeply", "math", "equation", "ගණිතය", "කෝඩ්", "විස්තර කරන්න"])
 
     env_models = [m.strip() for m in os.environ.get("GEMINI_MODELS", "").split(",") if m.strip()]
     if env_models:
-        models_to_try = env_models          # .env හරහා model නම් වෙනස් කළ හැක (GEMINI_MODELS=a,b,c)
+        models_to_try = list(env_models)          # .env / Vercel secret හරහා model නම් වෙනස් කළ හැක (GEMINI_MODELS=a,b,c)
+    elif live_query:
+        models_to_try = list(GEMINI_MODELS_FAST)
     elif is_complex:
-        models_to_try = ["gemini-3.8-flash", "gemini-2.5-pro", "gemini-3.5-flash-lite"]
+        models_to_try = list(GEMINI_MODELS_COMPLEX)
     else:
-        models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-1.5-pro", "gemini-2.5-pro"]
+        models_to_try = list(GEMINI_MODELS_NORMAL)
+    for extra in _GEMINI_DISCOVERED:
+        if extra not in models_to_try:
+            models_to_try.append(extra)
 
+    all_missing = True
+    last_client = None
     for idx, key in enumerate(valid_keys, 1):
         try:
             try:
-                client = genai.Client(api_key=key, http_options={"timeout": 30000})
+                client = genai.Client(api_key=key, http_options={"timeout": 30000 if is_complex else 20000})
             except Exception:
                 client = genai.Client(api_key=key)
+            last_client = client
+            quota_hit = False
             for model_name in models_to_try:
-                try:
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=prompt_content,
-                        config={"system_instruction": custom_system_instruction, "temperature": 0.7}
-                    )
-                    if response and response.text:
-                        SYSTEM_METRICS["api_calls_count"]["Gemini"] += 1
-                        SYSTEM_METRICS["token_usage_estimated"] += len(prompt_content.split()) + len(response.text.split())
-                        return response.text
-                except Exception as e:
-                    log_system_error(f"Gemini Key {idx} error ({model_name}): {e}", "Gemini")
+                if quota_hit:
+                    break
+                if _model_dead("Gemini", model_name):
+                    continue
+                for cfg in _gemini_config_variants(model_name, custom_system_instruction, is_complex):
+                    try:
+                        response = client.models.generate_content(model=model_name, contents=prompt_content, config=cfg)
+                        reply = getattr(response, "text", None)
+                        if reply and reply.strip():
+                            SYSTEM_METRICS["api_calls_count"]["Gemini"] += 1
+                            SYSTEM_METRICS["token_usage_estimated"] += len(prompt_content.split()) + len(reply.split())
+                            return reply
+                        all_missing = False
+                        break      # හිස් පිළිතුරක් (safety block ආදී) - ඊළඟ model එකට
+                    except Exception as e:
+                        msg = str(e)
+                        log_system_error(f"Gemini Key {idx} error ({model_name}): {e}", "Gemini")
+                        if _is_missing_model_error(msg) and not _is_quota_error(msg):
+                            _mark_model_dead("Gemini", model_name)      # මෙම model එක නැත - ඊළඟ model එකට
+                            break
+                        all_missing = False
+                        if _is_quota_error(msg):
+                            quota_hit = True                           # මෙම key එකේ limit - ඊළඟ key එකට
+                            break
+                        # වෙනත් දෝෂයක් (උදා: config එක පිළිගත නොහැක) - සරල config එකෙන් නැවත උත්සාහ කරයි
         except Exception as key_err:
+            all_missing = False
             log_system_error(f"Gemini Key {idx} client error: {key_err}", "Gemini")
+
+    # සියලුම candidate models නැතිවී ඇත්නම් - ගිණුමේ සැබෑ models ලැයිස්තුව ගෙන එකක් උත්සාහ කරයි (self-healing)
+    if all_missing and last_client is not None and not _GEMINI_DISCOVERED:
+        found = _gemini_discover_models(last_client)
+        if found:
+            _GEMINI_DISCOVERED.extend(found)
+            for model_name in found:
+                for key in valid_keys:
+                    try:
+                        client = genai.Client(api_key=key)
+                        response = client.models.generate_content(model=model_name, contents=prompt_content,
+                                                                  config={"system_instruction": custom_system_instruction})
+                        reply = getattr(response, "text", None)
+                        if reply and reply.strip():
+                            SYSTEM_METRICS["api_calls_count"]["Gemini"] += 1
+                            SYSTEM_METRICS["token_usage_estimated"] += len(prompt_content.split()) + len(reply.split())
+                            return reply
+                    except Exception as e:
+                        log_system_error(f"Gemini discovered model ({model_name}) failed: {e}", "Gemini")
     raise Exception("සියලුම Gemini API Keys සහ Models අසාර්ථක විය.")
+
+
+# ================= OpenAI-compatible providers (Groq / OpenRouter / Cerebras / Together / DeepInfra / SambaNova / GitHub / Cloudflare) =================
+async def _openai_compat_chat(provider: str, url: str, keys, models, prompt_content: str, system_instruction: str,
+                              timeout: float = 12.0, extra_headers=None, payload_extra=None, url_for_key=None):
+    """key + model ලැයිස්තුවක් හරහා OpenAI-compatible chat API එකක් උත්සාහ කරයි. පිළිතුර හෝ None ලබා දේ."""
+    async with httpx.AsyncClient() as client:
+        for idx, key in enumerate(keys, 1):
+            target = url_for_key(idx - 1, key) if url_for_key else url
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+            if extra_headers:
+                headers.update(extra_headers)
+            key_rejected = False
+            for model in models:
+                if key_rejected:
+                    break                                       # මෙම key එක වැරදියි (401/403) - ඊළඟ key එකට
+                if _model_dead(provider, model):
+                    continue
+                base_payload = {
+                    "model": model,
+                    "messages": [{"role": "system", "content": system_instruction}, {"role": "user", "content": prompt_content}],
+                    "temperature": 0.7
+                }
+                extra = payload_extra(model) if payload_extra else {}
+                for variant in ([extra, {}] if extra else [{}]):
+                    try:
+                        resp = await client.post(target, json={**base_payload, **variant}, headers=headers, timeout=timeout)
+                    except Exception as e:
+                        log_system_error(f"{provider} Key {idx} ({model}) failed: {e}", provider)
+                        break                                   # network/timeout - ඊළඟ model එකට
+                    if resp.status_code == 200:
+                        try:
+                            reply = resp.json()["choices"][0]["message"].get("content") or ""
+                        except Exception:
+                            reply = ""
+                        if isinstance(reply, list):
+                            reply = "".join(part.get("text", "") for part in reply if isinstance(part, dict))
+                        if reply and reply.strip():
+                            _count_call(provider, prompt_content, reply)
+                            return reply
+                        break                                   # හිස් පිළිතුරක් - ඊළඟ model එකට
+                    _log_http_failure(provider, idx, resp)
+                    code, body_text = resp.status_code, resp.text
+                    if code in (401, 403):
+                        key_rejected = True
+                        break
+                    if code == 400 and variant and "reasoning" in body_text.lower():
+                        continue                                # reasoning param එක පිළිගත නොහැක - එය නැතිව නැවත උත්සාහ කරයි
+                    if code in (400, 404, 410, 422) and _is_missing_model_error(body_text) and not _is_quota_error(body_text):
+                        _mark_model_dead(provider, model)
+                    break
+    return None
+
+
+def _gptoss_reasoning_low(model: str) -> dict:
+    return {"reasoning_effort": "low"} if "gpt-oss" in model else {}
+
 
 async def call_groq(prompt_content: str, custom_system_instruction: str) -> str:
     valid_keys = [k.strip() for k in GROQ_KEYS if k and k.strip()]
     if not valid_keys: raise Exception("Groq API Keys සකසා නොමැත.")
-    groq_models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
-    async with httpx.AsyncClient() as client:
-        for idx, key in enumerate(valid_keys, 1):
-            for model in groq_models:
-                try:
-                    url = "https://api.groq.com/openai/v1/chat/completions"
-                    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-                    payload = {
-                        "model": model,
-                        "messages": [{"role": "system", "content": custom_system_instruction}, {"role": "user", "content": prompt_content}],
-                        "temperature": 0.7
-                    }
-                    resp = await client.post(url, json=payload, headers=headers, timeout=10.0)
-                    _log_http_failure("Groq", idx, resp)
-                    if resp.status_code == 200:
-                        res_data = resp.json()
-                        reply = res_data["choices"][0]["message"]["content"]
-                        if reply and reply.strip():
-                            _count_call("Groq", prompt_content, reply)
-                            return reply
-                except Exception as e:
-                    log_system_error(f"Groq Key {idx} ({model}) failed: {e}", "Groq")
+    # llama-3.3-70b-versatile / llama-3.1-8b-instant 2026-08-16 ට Groq විසින් ඉවත් කළා (free/developer tier) - gpt-oss ප්‍රථමයෙන්
+    groq_models = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+    reply = await _openai_compat_chat("Groq", "https://api.groq.com/openai/v1/chat/completions", valid_keys, groq_models,
+                                      prompt_content, custom_system_instruction, timeout=10.0, payload_extra=_gptoss_reasoning_low)
+    if reply:
+        return reply
     raise Exception("සියලුම Groq Keys අසාර්ථක විය.")
+
 
 async def call_openrouter(prompt_content: str, custom_system_instruction: str) -> str:
     valid_keys = [k.strip() for k in OPENROUTER_KEYS if k and k.strip()]
-    async with httpx.AsyncClient() as client:
-        for idx, key in enumerate(valid_keys, 1):
-            try:
-                url = "https://openrouter.ai/api/v1/chat/completions"
-                headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": "openrouter/auto",
-                    "messages": [{"role": "system", "content": custom_system_instruction}, {"role": "user", "content": prompt_content}],
-                    "temperature": 0.7
-                }
-                resp = await client.post(url, json=payload, headers=headers, timeout=15.0)
-                _log_http_failure("OpenRouter", idx, resp)
-                if resp.status_code == 200:
-                    res_data = resp.json()
-                    reply = res_data["choices"][0]["message"]["content"]
-                    if reply and reply.strip():
-                        _count_call("OpenRouter", prompt_content, reply)
-                        return reply
-            except Exception as e:
-                log_system_error(f"OpenRouter Key {idx} failed: {e}", "OpenRouter")
+    reply = await _openai_compat_chat("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", valid_keys,
+                                      ["openrouter/auto", "openai/gpt-oss-120b", "meta-llama/llama-3.3-70b-instruct"],
+                                      prompt_content, custom_system_instruction, timeout=15.0)
+    if reply:
+        return reply
     raise Exception("සියලුම OpenRouter Keys අසාර්ථක විය.")
+
 
 async def call_cerebras(prompt_content: str, custom_system_instruction: str) -> str:
     valid_keys = [k.strip() for k in CEREBRAS_KEYS if k and k.strip()]
-    async with httpx.AsyncClient() as client:
-        for idx, key in enumerate(valid_keys, 1):
-            try:
-                url = "https://api.cerebras.ai/v1/chat/completions"
-                headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": "llama3.1-70b",
-                    "messages": [{"role": "system", "content": custom_system_instruction}, {"role": "user", "content": prompt_content}],
-                    "temperature": 0.7
-                }
-                resp = await client.post(url, json=payload, headers=headers, timeout=10.0)
-                _log_http_failure("Cerebras", idx, resp)
-                if resp.status_code == 200:
-                    res_data = resp.json()
-                    reply = res_data["choices"][0]["message"]["content"]
-                    if reply and reply.strip():
-                        _count_call("Cerebras", prompt_content, reply)
-                        return reply
-            except Exception as e:
-                log_system_error(f"Cerebras Key {idx} failed: {e}", "Cerebras")
+    # llama3.1-70b Cerebras විසින් ඉවත් කළා - gpt-oss-120b / qwen-3.8-27b දැන් ඇත (පරණ නම් අගට)
+    reply = await _openai_compat_chat("Cerebras", "https://api.cerebras.ai/v1/chat/completions", valid_keys,
+                                      ["gpt-oss-120b", "qwen-3.8-27b", "llama-3.3-70b", "llama3.1-70b"],
+                                      prompt_content, custom_system_instruction, timeout=10.0, payload_extra=_gptoss_reasoning_low)
+    if reply:
+        return reply
     raise Exception("සියලුම Cerebras Keys අසාර්ථක විය.")
+
 
 async def call_together(prompt_content: str, custom_system_instruction: str) -> str:
     valid_keys = [k.strip() for k in TOGETHER_KEYS if k and k.strip()]
-    async with httpx.AsyncClient() as client:
-        for idx, key in enumerate(valid_keys, 1):
-            try:
-                url = "https://api.together.xyz/v1/chat/completions"
-                headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": "meta-llama/Llama-3-70b-chat-hf",
-                    "messages": [{"role": "system", "content": custom_system_instruction}, {"role": "user", "content": prompt_content}],
-                    "temperature": 0.7
-                }
-                resp = await client.post(url, json=payload, headers=headers, timeout=15.0)
-                _log_http_failure("Together", idx, resp)
-                if resp.status_code == 200:
-                    res_data = resp.json()
-                    reply = res_data["choices"][0]["message"]["content"]
-                    if reply and reply.strip():
-                        _count_call("Together", prompt_content, reply)
-                        return reply
-            except Exception as e:
-                log_system_error(f"Together Key {idx} failed: {e}", "Together")
+    # meta-llama/Llama-3-70b-chat-hf ඉවත් වී ඇත; Llama-3.3-70B-Instruct-Turbo 2026-10-22 ට serverless වලින් ඉවත් කළා
+    reply = await _openai_compat_chat("Together", "https://api.together.xyz/v1/chat/completions", valid_keys,
+                                      ["openai/gpt-oss-120b", "meta-models/Muse-Glimmer-30B",
+                                       "meta-llama/Llama-3.3-70B-Instruct-Turbo", "meta-llama/Llama-3-70b-chat-hf"],
+                                      prompt_content, custom_system_instruction, timeout=15.0)
+    if reply:
+        return reply
     raise Exception("සියලුම Together AI Keys අසාර්ථක විය.")
+
 
 async def call_deepinfra(prompt_content: str, custom_system_instruction: str) -> str:
     valid_keys = [k.strip() for k in DEEPINFRA_KEYS if k and k.strip()]
-    async with httpx.AsyncClient() as client:
-        for idx, key in enumerate(valid_keys, 1):
-            try:
-                url = "https://api.deepinfra.com/v1/openai/chat/completions"
-                headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-                payload = {
-                    "model": "meta-llama/Meta-Llama-3-70B-Instruct",
-                    "messages": [{"role": "system", "content": custom_system_instruction}, {"role": "user", "content": prompt_content}],
-                    "temperature": 0.7
-                }
-                resp = await client.post(url, json=payload, headers=headers, timeout=15.0)
-                _log_http_failure("DeepInfra", idx, resp)
-                if resp.status_code == 200:
-                    res_data = resp.json()
-                    reply = res_data["choices"][0]["message"]["content"]
-                    if reply and reply.strip():
-                        _count_call("DeepInfra", prompt_content, reply)
-                        return reply
-            except Exception as e:
-                log_system_error(f"DeepInfra Key {idx} failed: {e}", "DeepInfra")
+    reply = await _openai_compat_chat("DeepInfra", "https://api.deepinfra.com/v1/openai/chat/completions", valid_keys,
+                                      ["meta-llama/Llama-3.3-70B-Instruct-Turbo", "openai/gpt-oss-120b",
+                                       "meta-llama/Llama-3.3-70B-Instruct", "meta-llama/Meta-Llama-3-70B-Instruct"],
+                                      prompt_content, custom_system_instruction, timeout=15.0)
+    if reply:
+        return reply
     raise Exception("සියලුම DeepInfra Keys අසාර්ථක විය.")
+
 
 async def call_cohere(prompt_content: str, custom_system_instruction: str) -> str:
     valid_keys = [k.strip() for k in COHERE_KEYS if k and k.strip()]
     async with httpx.AsyncClient() as client:
         for idx, key in enumerate(valid_keys, 1):
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+            # command-r-plus (v1) 2025-09-15 ට Cohere විසින් ඉවත් කළා - v2 chat API සහ වත්මන් Command models භාවිතා වේ
+            for model in ("command-a-plus-05-2026", "command-a-03-2025", "command-r-plus-08-2024", "command-r-08-2024"):
+                if _model_dead("Cohere", model):
+                    continue
+                try:
+                    payload = {"model": model, "messages": [{"role": "system", "content": custom_system_instruction},
+                                                            {"role": "user", "content": prompt_content}]}
+                    resp = await client.post("https://api.cohere.com/v2/chat", json=payload, headers=headers, timeout=15.0)
+                    if resp.status_code == 200:
+                        parts = resp.json().get("message", {}).get("content", [])
+                        reply = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+                        if reply and reply.strip():
+                            _count_call("Cohere", prompt_content, reply)
+                            return reply
+                        continue
+                    _log_http_failure("Cohere", idx, resp)
+                    if resp.status_code in (401, 403) or resp.status_code == 429:
+                        break
+                    if _is_missing_model_error(resp.text):
+                        _mark_model_dead("Cohere", model)
+                except Exception as e:
+                    log_system_error(f"Cohere Key {idx} ({model}) failed: {e}", "Cohere")
+            # පරණ v1 endpoint (අවසාන විකල්පයක් ලෙස)
             try:
-                url = "https://api.cohere.ai/v1/chat"
-                headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
                 payload = {"model": "command-r-plus", "message": prompt_content, "preamble": custom_system_instruction}
-                resp = await client.post(url, json=payload, headers=headers, timeout=15.0)
-                _log_http_failure("Cohere", idx, resp)
+                resp = await client.post("https://api.cohere.ai/v1/chat", json=payload, headers=headers, timeout=15.0)
                 if resp.status_code == 200:
-                    res_data = resp.json()
-                    reply = res_data.get("text", "")
+                    reply = resp.json().get("text", "")
                     if reply and reply.strip():
                         _count_call("Cohere", prompt_content, reply)
                         return reply
             except Exception as e:
                 log_system_error(f"Cohere Key {idx} failed: {e}", "Cohere")
     raise Exception("සියලුම Cohere Keys අසාර්ථක විය.")
+
+
+async def call_sambanova(prompt_content: str, custom_system_instruction: str) -> str:
+    valid_keys = [k.strip() for k in SAMBANOVA_KEYS if k and k.strip()]
+    if not valid_keys: raise Exception("SambaNova API Keys සකසා නොමැත.")
+    reply = await _openai_compat_chat("SambaNova", "https://api.sambanova.ai/v1/chat/completions", valid_keys,
+                                      ["gpt-oss-120b", "Meta-Llama-3.3-70B-Instruct", "DeepSeek-V3.1", "gemma-4-31B-it"],
+                                      prompt_content, custom_system_instruction, timeout=15.0)
+    if reply:
+        return reply
+    raise Exception("සියලුම SambaNova Keys අසාර්ථක විය.")
+
+
+async def call_github_models(prompt_content: str, custom_system_instruction: str) -> str:
+    valid_keys = [k.strip() for k in GITHUB_TOKENS if k and k.strip()]
+    if not valid_keys: raise Exception("GitHub Models tokens සකසා නොමැත.")
+    reply = await _openai_compat_chat("GitHub", "https://models.github.ai/inference/chat/completions", valid_keys,
+                                      ["openai/gpt-4.1-mini", "openai/gpt-4.1", "openai/gpt-4o-mini"],
+                                      prompt_content, custom_system_instruction, timeout=15.0,
+                                      extra_headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+    if reply:
+        return reply
+    raise Exception("සියලුම GitHub Models tokens අසාර්ථක විය.")
+
+
+async def call_cloudflare(prompt_content: str, custom_system_instruction: str) -> str:
+    accounts = [a.strip() for a in CLOUDFLARE_ACCOUNTS if a and a.strip()]
+    tokens = [t.strip() for t in CLOUDFLARE_TOKENS if t and t.strip()]
+    if not accounts or not tokens: raise Exception("Cloudflare Workers AI keys සකසා නොමැත.")
+    pairs = list(zip(accounts, tokens)) if len(accounts) == len(tokens) else [(accounts[0], t) for t in tokens]
+    reply = await _openai_compat_chat("Cloudflare", "", [p[1] for p in pairs],
+                                      ["@cf/openai/gpt-oss-120b", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"],
+                                      prompt_content, custom_system_instruction, timeout=15.0,
+                                      url_for_key=lambda i, k: f"https://api.cloudflare.com/client/v4/accounts/{pairs[i][0]}/ai/v1/chat/completions")
+    if reply:
+        return reply
+    raise Exception("සියලුම Cloudflare Workers AI keys අසාර්ථක විය.")
+
+
+
+
+
+
+
+AI_TIME_BUDGET_SECONDS = float(os.environ.get("AI_TIME_BUDGET", "28" if IS_VERCEL else "45"))
 
 async def generate_ai_response_fallback(prompt_content: str, custom_system_instruction: str):
     start_time = time.time()
@@ -1048,19 +1226,26 @@ async def generate_ai_response_fallback(prompt_content: str, custom_system_instr
         ("Cerebras AI (Priority 4)", call_cerebras),
         ("Together AI (Priority 5)", call_together),
         ("DeepInfra (Priority 6)", call_deepinfra),
-        ("Cohere API (Priority 7)", call_cohere)
+        ("Cohere API (Priority 7)", call_cohere),
+        ("SambaNova (Priority 8)", call_sambanova),
+        ("GitHub Models (Priority 9)", call_github_models),
+        ("Cloudflare Workers AI (Priority 10)", call_cloudflare)
     ]
     errors = []
     for provider_name, provider_fn in ai_providers:
+        remaining = AI_TIME_BUDGET_SECONDS - (time.time() - start_time)
+        if remaining <= 1:
+            errors.append(f"{provider_name}: කාල සීමාව ඉක්මවා ඇත")
+            break      # (Vercel වැනි තැන්වල function timeout එකට පෙර පිළිවෙළින් දෝෂයක් ලබා දීමට)
         try:
             print(f"Attempting AI Response via [{provider_name}]...")
             if asyncio.iscoroutinefunction(provider_fn):
-                reply = await provider_fn(prompt_content, custom_system_instruction)
+                reply = await asyncio.wait_for(provider_fn(prompt_content, custom_system_instruction), timeout=remaining)
             else:
                 # Sync providers (Gemini) වෙනම thread එකක ධාවනය කරයි - එවිට server එකේ event loop එක (live voice ඇතුළුව) හිර නොවේ
                 reply = await asyncio.wait_for(
                     asyncio.to_thread(provider_fn, prompt_content, custom_system_instruction),
-                    timeout=60
+                    timeout=min(60, remaining)
                 )
             if reply and len(reply.strip()) > 0:
                 elapsed = round((time.time() - start_time) * 1000, 2)
@@ -1123,6 +1308,7 @@ class ChatRequest(BaseModel):
     enable_search: bool = True
     session_id: Optional[str] = None
     history: Optional[List[ChatMessage]] = []
+    live: Optional[bool] = False      # Live Voice mode (HTTP fallback): short spoken-style answers, no web search
 
 class AuthRequest(BaseModel):
     email: str
@@ -1142,6 +1328,7 @@ class UpdateProfileRequest(BaseModel):
     purpose: Optional[str] = None
     password: Optional[str] = None
     voice_preference: Optional[str] = "male"
+    voice_style: Optional[str] = None
     display_type: Optional[str] = "face"
     profile_pic: Optional[str] = None
 
@@ -1154,6 +1341,7 @@ class MessageRequest(BaseModel):
 class TTSRequest(BaseModel):
     text: str
     voice: Optional[str] = "male"
+    style: Optional[str] = "nova"      # nova / echo / onyx / breeze
 
 # ================= API ENDPOINTS =================
 
@@ -1165,6 +1353,43 @@ async def serve_index():
     return HTMLResponse("<h2>Nexuz Backend is Running Successfully!</h2>")
 
 # ================= EDGE-TTS HYBRID VOICE ENDPOINT =================
+# Edge TTS සිංහල කටහඬවල් - locale එක "si-LK" ("lk-LK" යනුවෙන් voice එකක් නැත, ඒ නිසා කලින් TTS කිසිදා වැඩ නොකර browser කටහඬට වැටුණි)
+TTS_VOICES = {
+    "female": ["si-LK-ThiliniNeural", "lk-LK-ThiliniNeural"],
+    "male": ["si-LK-SameeraNeural", "lk-LK-SameeraNeural"],
+}
+# Settings හි "Voice Model Style" -> කටහඬේ වේගය / ස්වරය (පෙර මෙම පාලකය කිසිවක් නොකළේය)
+TTS_STYLES = {
+    "nova": {"rate": "+0%", "pitch": "+0Hz"},       # Natural & Soft
+    "echo": {"rate": "-4%", "pitch": "-2Hz"},       # Warm & Clear
+    "onyx": {"rate": "-8%", "pitch": "-10Hz"},      # Deep & Professional
+    "breeze": {"rate": "+10%", "pitch": "+4Hz"},    # Energetic
+}
+_TTS_CACHE = {}
+_TTS_CACHE_MAX = 48
+
+async def _edge_tts_audio(text: str, voices, style: str = "nova") -> bytes:
+    last_error = None
+    prosody = TTS_STYLES.get(style, TTS_STYLES["nova"])
+    for voice_name in voices:
+        for attempt in range(2):
+            try:
+                try:
+                    communicate = edge_tts.Communicate(text, voice_name, rate=prosody["rate"], pitch=prosody["pitch"])
+                except TypeError:
+                    communicate = edge_tts.Communicate(text, voice_name)
+                chunks = []
+                async for chunk in communicate.stream():
+                    if chunk.get("type") == "audio":
+                        chunks.append(chunk["data"])
+                if chunks:
+                    return b"".join(chunks)
+                last_error = Exception(f"{voice_name}: audio ලැබුණේ නැත")
+            except Exception as e:
+                last_error = e
+    raise last_error or Exception("TTS අසාර්ථකයි")
+
+
 @app.post("/api/tts")
 async def text_to_speech_edge(req: TTSRequest):
     text = (req.text or "").strip()
@@ -1173,32 +1398,26 @@ async def text_to_speech_edge(req: TTSRequest):
     text = text[:5000]
 
     # Correctly select voice based on user preference (Female / Male)
-    voice_name = "lk-LK-ThiliniNeural" if req.voice == "female" else "lk-LK-SameeraNeural"
+    gender = "female" if str(req.voice or "").strip().lower() == "female" else "male"
+    voices = TTS_VOICES[gender]
 
-    # එකම text එක එකවර ඉල්ලූ විට ගොනු එකිනෙක ඉරා නොයන ලෙස සෑම request එකකටම අනන්‍ය නමක්
-    temp_audio_path = os.path.join(LOCAL_VAULT_DIR, f"tts_{uuid.uuid4().hex}.mp3")
+    style = str(req.style or "nova").strip().lower()
+    if style not in TTS_STYLES:
+        style = "nova"
+
+    cache_key = (gender, style, text)
+    audio = _TTS_CACHE.get(cache_key)
     try:
-        communicate = edge_tts.Communicate(text, voice_name)
-        await communicate.save(temp_audio_path)
+        if audio is None:
+            # ගොනුවක් නොලියා memory එකේම audio එක හදයි (Vercel වල වේගවත් සහ ආරක්ෂිත)
+            audio = await asyncio.wait_for(_edge_tts_audio(text, voices, style), timeout=25)
+            if len(text) <= 400:
+                if len(_TTS_CACHE) >= _TTS_CACHE_MAX:
+                    _TTS_CACHE.pop(next(iter(_TTS_CACHE)), None)
+                _TTS_CACHE[cache_key] = audio
         SYSTEM_METRICS["api_calls_count"]["EdgeTTS"] += 1
-
-        def iterfile():
-            try:
-                with open(temp_audio_path, mode="rb") as file_like:
-                    yield from file_like
-            finally:
-                try:
-                    os.remove(temp_audio_path)
-                except Exception:
-                    pass
-
-        return StreamingResponse(iterfile(), media_type="audio/mpeg")
+        return StreamingResponse(iter([audio]), media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
     except Exception as e:
-        try:
-            if os.path.exists(temp_audio_path):
-                os.remove(temp_audio_path)
-        except Exception:
-            pass
         log_system_error(str(e), "EdgeTTS")
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1363,6 +1582,8 @@ def register(req: AuthRequest, request: Request):
     existing = users_ref.where("email", "==", email).limit(1).get()
     if len(existing) == 0 and email_lower != email:
         existing = users_ref.where("email", "==", email_lower).limit(1).get()
+    if len(existing) == 0:
+        existing = users_ref.where("email_lower", "==", email_lower).limit(1).get()
     if len(existing) > 0:
         return {"success": False, "message": "මෙම Email එකෙන් මීට පෙර Account එකක් සාදා ඇත!"}
 
@@ -1379,9 +1600,11 @@ def register(req: AuthRequest, request: Request):
         "country": req.country,
         "purpose": req.purpose,
         "email": email_lower,
+        "email_lower": email_lower,
         "password": hash_password(req.password),
         "is_creator": is_creator,
         "voice_preference": "male",
+        "voice_style": "nova",
         "display_type": "face",
         "profile_pic": "",
         "created_at": datetime.now()
@@ -1399,6 +1622,7 @@ def register(req: AuthRequest, request: Request):
         "email": email_lower,
         "is_creator": is_creator,
         "voice_preference": "male",
+        "voice_style": "nova",
         "display_type": "face",
         "profile_pic": ""
     }
@@ -1422,9 +1646,20 @@ def login(req: AuthRequest, request: Request):
         return {"success": False, "message": "ඉතා වැඩි අසාර්ථක උත්සාහයන්. විනාඩි 5කින් පසු නැවත උත්සාහ කරන්න."}
 
     users_ref = db.collection("users")
-    candidates = list(users_ref.where("email", "==", email).limit(5).get())
-    if not candidates and email.lower() != email:
-        candidates = list(users_ref.where("email", "==", email.lower()).limit(5).get())
+    # පරණ ගිණුම් වල email එක ලියාපදිංචි කළ අකුරු ආකාරයටම (උදා: Alice@x.com) තැන්පත් වී ඇති නිසා, එය වෙනස් ආකාරයකින් (alice@x.com) ටයිප් කළත් login වීමට
+    # email_lower සහ සාමාන්‍ය අකුරු ආකාර කිහිපයම පරීක්ෂා කරයි.
+    candidates = []
+    seen_ids = set()
+    for field, value in (("email_lower", email.lower()), ("email", email), ("email", email.lower()),
+                         ("email", email.capitalize()), ("email", email.title()), ("email", email.upper())):
+        if candidates and field == "email" and value != email:
+            break
+        for found in users_ref.where(field, "==", value).limit(5).get():
+            if found.id not in seen_ids:
+                seen_ids.add(found.id)
+                candidates.append(found)
+        if candidates:
+            break
 
     matched = None
     for doc in candidates:
@@ -1439,6 +1674,11 @@ def login(req: AuthRequest, request: Request):
     rate_clear(rl_key)
     u_data = matched.to_dict()
     u_id = matched.id
+    if not u_data.get("email_lower") and u_data.get("email"):
+        try:
+            matched.reference.update({"email_lower": str(u_data.get("email")).strip().lower()})
+        except Exception:
+            pass
 
     # පරණ SHA-256 password එකක් නම් අලුත් ආරක්ෂිත hash එකට ස්වයංක්‍රීයව මාරු කරයි
     stored_hash = u_data.get("password", "")
@@ -1496,6 +1736,8 @@ def update_profile(req: UpdateProfileRequest, request: Request):
         update_dict["password"] = hash_password(req.password.strip())
     if req.voice_preference:
         update_dict["voice_preference"] = req.voice_preference
+    if req.voice_style and str(req.voice_style).lower() in TTS_STYLES:
+        update_dict["voice_style"] = str(req.voice_style).lower()
     if req.display_type:
         update_dict["display_type"] = req.display_type
 
@@ -1513,6 +1755,7 @@ def update_profile(req: UpdateProfileRequest, request: Request):
         "success": True,
         "profile_pic": pic,
         "voice_preference": req.voice_preference,
+        "voice_style": req.voice_style,
         "display_type": req.display_type
     }
 
@@ -1732,7 +1975,7 @@ async def chat_endpoint(req: ChatRequest, request: Request):
     user_full_name = (req.full_name or user_first_name)[:120]
 
     async def _do_search():
-        if not req.enable_search:
+        if not req.enable_search or req.live:
             return ""
         try:
             # Web Search එක දැන් await කරලා වේගයෙන් ලබාගත හැක (තත්පර 12කට වඩා ගත වුවහොත් අත්හැර පිළිතුරු දෙයි)
@@ -1756,7 +1999,7 @@ async def chat_endpoint(req: ChatRequest, request: Request):
             context_turns.append(f"{role_label}: {str(msg.content)[:1500]}")
         context_str = "[Previous Conversation Memory]:\n" + "\n".join(context_turns) + "\n\n"
 
-    prompt_content = f"{context_str}Current User Question: {user_prompt}"
+    prompt_content = f"{context_str}{'Live User Query' if req.live else 'Current User Question'}: {user_prompt}"
     if search_context:
         prompt_content = f"[Real-time Web Search Results & Images]:\n{search_context}\n\n" + prompt_content
 
@@ -1766,6 +2009,9 @@ async def chat_endpoint(req: ChatRequest, request: Request):
         custom_system_instruction = system_instruction + f"\n\nවත්මන් පරිශීලකයා ඔබේ සැබෑ Creator (නිර්මාතෘ) වන E.M.Chamath Manujaya වේ. ඔහුට ඉතාමත් ගෞරවයෙන් 'Sir' හෝ 'Creator' ලෙස අමතා විශේෂ සැලකිල්ලෙන් පිළිතුරු සපයන්න."
     else:
         custom_system_instruction = system_instruction + f"\n\nපරිශීලකයාගේ සම්පූර්ණ නම: {user_full_name}. පළමු නම: {user_first_name}."
+
+    if req.live:
+        custom_system_instruction += LIVE_VOICE_STYLE
 
     try:
         bot_reply, active_provider = await generate_ai_response_fallback(prompt_content, custom_system_instruction)

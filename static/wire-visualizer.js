@@ -26,6 +26,7 @@
         haloCount: 1700,
         shardCount: 240,
         tintBackground: true,
+        debug: false,              // true = expose the internal state as window.__nexuzWire (for testing)
         useOriginalSphere: false   // true = display type "sphere" uses the icosahedron engine inside script.js instead of this orb
     };
     window.NEXUZ_WIRE = WIRE;
@@ -52,6 +53,7 @@
     // ---- state -------------------------------------------------------------
     const W = {
         ready: false, failed: false, delegated: false, raf: 0, last: 0,
+        gltf: null, faceLoading: false, faceWaiters: [], faceFailed: false, shardFade: 0, flat: 0, peak: 0.3, openSmooth: 0,
         renderer: null, scene: null, camera: null, root: null,
         mode: 'face', mix: 0, level: 0, userPulse: 0,
         sphere: null, halo: null, face: null, shards: null,
@@ -133,13 +135,51 @@
     function updateLevel(t, dt) {
         let target = 0;
         if (aiSpeaking()) {
-            if (tapActive && aNode) target = realLevel();
-            else target = clamp(0.28 + 0.45 * Math.abs(Math.sin(t * 7.3)) * Math.abs(Math.sin(t * 3.1 + 1)) + 0.12 * Math.sin(t * 17), 0, 1);
+            let usingReal = false;
+            if (tapActive && aNode) {
+                const real = realLevel();
+                W.flat = real < 0.03 ? W.flat + dt : 0;             // the analyser delivers silence (suspended context etc.)
+                usingReal = W.flat < 0.5;
+                if (usingReal) {
+                    W.peak = Math.max(real, W.peak * Math.pow(0.5, dt));      // slowly decaying peak -> automatic gain
+                    target = clamp(real / Math.max(0.3, W.peak), 0, 1);
+                }
+            }
+            if (!usingReal) {                                        // simulated syllables (browser voice / analyser unavailable)
+                target = clamp(0.3 + 0.5 * Math.abs(Math.sin(t * 6.5)) * Math.abs(Math.sin(t * 2.7 + 1)) + 0.15 * Math.sin(t * 17), 0, 1);
+            }
         } else if (W.userPulse > 0.02) {
             target = W.userPulse * 0.55;
         }
         W.userPulse *= Math.pow(0.9, dt * 60);
-        W.level += (target - W.level) * (target > W.level ? 0.35 : 0.12);
+        W.level += (target - W.level) * (target > W.level ? 0.4 : 0.14);
+    }
+
+    // ---- face.glb: loaded once, cached; started at page load so the face is ready the moment Live mode opens ----
+    function loadFaceModel(onReady, onFail) {
+        if (W.gltf) { onReady(W.gltf); return; }
+        if (typeof THREE === 'undefined' || typeof THREE.GLTFLoader === 'undefined') {
+            if (onFail) onFail(new Error('THREE.GLTFLoader missing'));
+            return;
+        }
+        W.faceWaiters.push([onReady, onFail]);
+        if (W.faceLoading) return;
+        W.faceLoading = true;
+        new THREE.GLTFLoader().load(WIRE.glbUrl, (gltf) => {
+            W.faceLoading = false;
+            W.gltf = gltf;
+            const waiters = W.faceWaiters.splice(0);
+            waiters.forEach((w) => { try { w[0](gltf); } catch (e) { console.warn('[NexuzWire] face build failed:', e); if (w[1]) w[1](e); } });
+        }, undefined, (err) => {
+            W.faceLoading = false;
+            console.warn('[NexuzWire] could not load ' + WIRE.glbUrl + ' (put face.glb inside the static/ folder).', err);
+            const waiters = W.faceWaiters.splice(0);
+            waiters.forEach((w) => { if (w[1]) w[1](err); });
+        });
+    }
+
+    function preloadFace() {
+        if (WIRE.enabled) loadFaceModel(() => {}, () => {});
     }
 
     // ---- textures ----------------------------------------------------------
@@ -247,6 +287,8 @@
     }
 
     // ---- FACE (from face.glb) ----------------------------------------------
+    const EYE_X = 31, EYE_Y = 18, EYE_Z = 6.5, MOUTH_Y = -47.5, CHIN_Y = -95;
+
     function buildFace(gltf) {
         gltf.scene.updateMatrixWorld(true);
         let mesh = null;
@@ -290,6 +332,51 @@
             }
         }
 
+        // ---- jaw weights ---------------------------------------------------------------------------------
+        // The lips are two rows of vertices that sit at the SAME position (a seam): upper-lip copy and lower-lip copy.
+        // A weight based on height alone cannot separate them (the lower lip barely moved), so the copies are told apart by
+        // the position of their neighbours: neighbours below the seam -> lower lip (moves), neighbours above -> upper lip (stays).
+        const nb = new Array(n);
+        for (let j = 0; j < n; j++) nb[j] = [];
+        for (let i = 0; i + 2 < ia.length; i += 3) {
+            const a = ia[i], b = ia[i + 1], c = ia[i + 2];
+            nb[a].push(b, c); nb[b].push(a, c); nb[c].push(a, b);
+        }
+        const posKey = (j) => Math.round(rest[j * 3] * 50) + ',' + Math.round(rest[j * 3 + 1] * 50) + ',' + Math.round(rest[j * 3 + 2] * 50);
+        const groups = {};
+        for (let j = 0; j < n; j++) {
+            const x = rest[j * 3], y = rest[j * 3 + 1], z = rest[j * 3 + 2];
+            if (Math.abs(x) < 16 && y > -51 && y < -45 && z > 20) (groups[posKey(j)] = groups[posKey(j)] || []).push(j);
+        }
+        const seam = new Int8Array(n);                   // 1 = lower-lip copy, -1 = upper-lip copy, 0 = not on a seam
+        Object.keys(groups).forEach((k) => {
+            const g = groups[k];
+            if (g.length < 2) return;
+            const avg = g.map((j) => {
+                let sum = 0, cnt = 0;
+                nb[j].forEach((q) => { if (posKey(q) !== k) { sum += rest[q * 3 + 1]; cnt++; } });
+                return cnt ? sum / cnt : rest[j * 3 + 1];
+            });
+            const mean = avg.reduce((a, b) => a + b, 0) / avg.length;
+            g.forEach((j, ix) => { seam[j] = avg[ix] < mean ? 1 : -1; });
+        });
+        const jaw = new Float32Array(n);
+        for (let j = 0; j < n; j++) {
+            jaw[j] = seam[j] === 1 ? 1 : (seam[j] === -1 ? 0 : smooth(MOUTH_Y + 0.2, MOUTH_Y - 1.1, rest[j * 3 + 1]));
+        }
+        // mouth geometry used by the dark mouth cavity
+        let zc = 33, zEdge = 31, halfW = 9.6;
+        {
+            let bestC = 1e9, bestE = -1;
+            for (let j = 0; j < n; j++) {
+                const x = rest[j * 3], y = rest[j * 3 + 1];
+                if (Math.abs(y - MOUTH_Y) < 0.6) {
+                    if (Math.abs(x) < bestC) { bestC = Math.abs(x); zc = rest[j * 3 + 2]; }
+                    if (Math.abs(x) < 11 && Math.abs(x) > bestE) { bestE = Math.abs(x); zEdge = rest[j * 3 + 2]; halfW = Math.abs(x); }
+                }
+            }
+        }
+
         const cur = new Float32Array(n * 3), scatter = new Float32Array(n * 3);
         const col = new Float32Array(n * 3), stagger = new Float32Array(n);
         for (let j = 0; j < n; j++) {
@@ -327,18 +414,192 @@
         const fill = new THREE.Mesh(fillGeo, fillMat);
         fill.renderOrder = 1;
 
+        const dustGeo = new THREE.BufferGeometry();
+        dustGeo.setAttribute('position', posAttr);
+        dustGeo.setAttribute('color', colAttr);
+        const dustMat = new THREE.PointsMaterial({ size: 3, map: dotTexture(), vertexColors: true, transparent: true, opacity: 0.9,
+                                                   blending: THREE.AdditiveBlending, depthWrite: false });
+        const dust = new THREE.Points(dustGeo, dustMat);
+        dust.renderOrder = 2.5;
+
         const group = new THREE.Group();
-        group.add(fill); group.add(lines);
-        return { group, lines, fill, lineGeo, fillGeo, lineMat, fillMat, posAttr, colAttr, cur, rest, scatter, col, stagger, n, assembly: 0 };
+        group.add(fill); group.add(lines); group.add(dust);
+        const eyes = buildEyes();
+        eyes.group.forEach((g) => group.add(g));
+        const mouth = buildMouth();
+        group.add(mouth.cavity); group.add(mouth.rim);
+        return { group, lines, fill, lineGeo, fillGeo, lineMat, fillMat, posAttr, colAttr, cur, rest, scatter, col, stagger, n, assembly: 0,
+                 dust, dustMat, ramp: 0, jaw, eyes, mouth, zc, zEdge, halfW, gaze: { x: 0, y: 0, tx: 0, ty: 0, next: 0 } };
     }
 
-    const EYE_Y = 18, MOUTH_Y = -47.5, CHIN_Y = -95;
+
+    // ---- eyeballs: ellipsoid wire globe + dark fill + iris rings + glowing pupil (the eye sockets used to be empty holes) ----
+    function buildEyes() {
+        const rx = 15, ry = 7, rz = 8, nLat = 9, nLon = 16;
+        const groups = [], eyes = [];
+        const vCount = (nLat + 1) * nLon;
+        const base = new Float32Array(vCount * 3), colr = new Float32Array(vCount * 3);
+        for (let i = 0, k = 0; i <= nLat; i++) {
+            const phi = Math.PI * 0.5 * (i / nLat);                  // front half of the ellipsoid only (z axis = looking direction)
+            for (let j = 0; j < nLon; j++, k += 3) {
+                const th = 2 * Math.PI * j / nLon;
+                base[k] = rx * Math.sin(phi) * Math.cos(th);
+                base[k + 1] = ry * Math.sin(phi) * Math.sin(th);
+                base[k + 2] = rz * Math.cos(phi);
+                const b = 0.45 + 0.55 * Math.cos(phi);
+                colr[k] = 0.35 * b; colr[k + 1] = 0.6 * b; colr[k + 2] = 1.0 * b;
+            }
+        }
+        const edgeIdx = [], triIdx = [];
+        for (let i = 0; i < nLat; i++) {
+            for (let j = 0; j < nLon; j++) {
+                const a = i * nLon + j, b = i * nLon + (j + 1) % nLon, c = (i + 1) * nLon + j, d = (i + 1) * nLon + (j + 1) % nLon;
+                edgeIdx.push(a, c);                                   // meridian
+                if (i > 0) edgeIdx.push(a, b);                        // ring
+                triIdx.push(a, c, b, b, c, d);
+            }
+        }
+        const irisSeg = 28;
+        const ring = (r1, r2) => {
+            const p = new Float32Array(irisSeg * 2 * 3);
+            for (let q = 0; q < irisSeg; q++) {
+                const a0 = 2 * Math.PI * q / irisSeg, a1 = 2 * Math.PI * (q + 1) / irisSeg;
+                p.set([r1 * Math.cos(a0), r2 * Math.sin(a0), 0, r1 * Math.cos(a1), r2 * Math.sin(a1), 0], q * 6);
+            }
+            return p;
+        };
+        [-1, 1].forEach((side) => {
+            const g = new THREE.Group();
+            g.position.set(side * EYE_X, EYE_Y, EYE_Z);
+
+            const posAttr = new THREE.BufferAttribute(base, 3);
+            const wireGeo = new THREE.BufferGeometry();
+            wireGeo.setAttribute('position', posAttr);
+            wireGeo.setAttribute('color', new THREE.BufferAttribute(colr, 3));
+            wireGeo.setIndex(edgeIdx);
+            const wireMat = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+            const wire = new THREE.LineSegments(wireGeo, wireMat);
+            wire.renderOrder = 3;
+
+            const fillGeo = new THREE.BufferGeometry();
+            fillGeo.setAttribute('position', posAttr);
+            fillGeo.setIndex(triIdx);
+            const fillMat = new THREE.MeshBasicMaterial({ color: 0x0a1280, transparent: true, opacity: 0, side: THREE.DoubleSide });
+            const fill = new THREE.Mesh(fillGeo, fillMat);
+            fill.renderOrder = 1.5;
+
+            const iris = new THREE.Group();
+            const mkRing = (r1, r2, color, order) => {
+                const geo = new THREE.BufferGeometry();
+                geo.setAttribute('position', new THREE.BufferAttribute(ring(r1, r2), 3));
+                const mat = new THREE.LineBasicMaterial({ color: color, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+                const ln = new THREE.LineSegments(geo, mat);
+                ln.renderOrder = order;
+                return { ln, mat };
+            };
+            const outer = mkRing(5.2, 3.6, 0x8fd2ff, 4), inner = mkRing(2.6, 1.8, 0xffffff, 4);
+            iris.add(outer.ln); iris.add(inner.ln);
+
+            const pGeo = new THREE.BufferGeometry();
+            pGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 0, 0.6]), 3));
+            const pMat = new THREE.PointsMaterial({ size: 7, map: dotTexture(), color: 0xdff3ff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+            const pupil = new THREE.Points(pGeo, pMat);
+            pupil.renderOrder = 5;
+            iris.add(pupil);
+
+            g.add(fill); g.add(wire); g.add(iris);
+            groups.push(g);
+            eyes.push({ g, iris, wireMat, fillMat, outerMat: outer.mat, innerMat: inner.mat, pupilMat: pMat });
+        });
+        return { group: groups, eyes, rx, ry, rz };
+    }
+
+    // ---- mouth cavity: a dark ellipse behind the lips + a glowing rim; it grows with the jaw so the open mouth is clearly visible ----
+    function buildMouth() {
+        const N = 28;
+        const cavPos = new Float32Array((N + 1) * 3);
+        const cavIdx = [];
+        for (let q = 0; q < N; q++) cavIdx.push(N, q, (q + 1) % N);
+        const cavPa = new THREE.BufferAttribute(cavPos, 3);
+        cavPa.setUsage(THREE.DynamicDrawUsage);
+        const cavGeo = new THREE.BufferGeometry();
+        cavGeo.setAttribute('position', cavPa);
+        cavGeo.setIndex(cavIdx);
+        const cavMat = new THREE.MeshBasicMaterial({ color: 0x01010e, transparent: true, opacity: 0, side: THREE.DoubleSide });
+        const cavity = new THREE.Mesh(cavGeo, cavMat);
+        cavity.renderOrder = 1.6;
+
+        const rimPos = new Float32Array(N * 2 * 3);
+        const rimPa = new THREE.BufferAttribute(rimPos, 3);
+        rimPa.setUsage(THREE.DynamicDrawUsage);
+        const rimGeo = new THREE.BufferGeometry();
+        rimGeo.setAttribute('position', rimPa);
+        const rimMat = new THREE.LineBasicMaterial({ color: 0x7fd0ff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+        const rim = new THREE.LineSegments(rimGeo, rimMat);
+        rim.renderOrder = 4;
+        return { cavity, rim, cavPos, cavPa, rimPos, rimPa, cavMat, rimMat, N };
+    }
+
+    function updateEyes(F, t, dt, level, blink, asm) {
+        const G = F.gaze, speaking = aiSpeaking();
+        if (t > G.next) {                                          // a new glance every 1-3 s (calmer while the AI talks)
+            G.tx = (Math.random() * 2 - 1) * (speaking ? 2.5 : 6);
+            G.ty = (Math.random() * 2 - 1) * (speaking ? 0.7 : 1.6);
+            G.next = t + 1.2 + Math.random() * 2.2;
+        }
+        const k = Math.min(1, dt * 9);
+        G.x += (G.tx - G.x) * k; G.y += (G.ty - G.y) * k;
+        const E = F.eyes, a = asm;
+        const squash = 1 - 0.92 * blink;
+        E.eyes.forEach((eye) => {
+            const zg = E.rz * Math.sqrt(Math.max(0, 1 - (G.x / E.rx) * (G.x / E.rx) - (G.y / E.ry) * (G.y / E.ry))) + 0.4;
+            eye.iris.position.set(G.x, G.y, zg);
+            eye.g.scale.y = Math.max(0.06, squash);
+            const glow = 0.75 + 0.25 * level;
+            eye.wireMat.opacity = 0.85 * a;
+            eye.fillMat.opacity = 0.96 * a;
+            eye.outerMat.opacity = 0.95 * a * glow;
+            eye.innerMat.opacity = 0.8 * a;
+            eye.pupilMat.opacity = a;
+            eye.pupilMat.size = 6.5 + 3.5 * level;                 // the pupil "breathes" with the voice
+        });
+    }
+
+    function updateMouth(F, open, asm) {
+        const M = F.mouth, N = M.N, a = asm;
+        const gap = open * 12;                                     // = how far the lower lip has dropped
+        const show = gap > 0.35;
+        M.cavMat.opacity = show ? 0.98 * a : 0;
+        M.rimMat.opacity = show ? Math.min(1, 0.35 + gap / 8) * a : 0;
+        M.cavity.visible = M.rim.visible = show;
+        if (!show) return;
+        const topY = MOUTH_Y - 0.05, cy = topY - gap / 2, bh = gap / 2 + 0.25;
+        const ax = F.halfW * 0.97;
+        for (let q = 0; q <= N; q++) {
+            const ang = 2 * Math.PI * q / N;
+            const x = q === N ? 0 : ax * Math.cos(ang);
+            const y = q === N ? cy : cy + bh * Math.sin(ang);
+            const u = x / Math.max(1e-3, F.halfW);
+            const z = F.zc + (F.zEdge - F.zc) * u * u - 2.6;        // slightly behind the lips, following their curve
+            M.cavPos[q * 3] = x; M.cavPos[q * 3 + 1] = y; M.cavPos[q * 3 + 2] = z;
+            if (q < N) {
+                const ang2 = 2 * Math.PI * (q + 1) / N;
+                const x2 = ax * Math.cos(ang2), y2 = cy + bh * Math.sin(ang2), u2 = x2 / Math.max(1e-3, F.halfW);
+                const z2 = F.zc + (F.zEdge - F.zc) * u2 * u2 - 2.5;
+                M.rimPos.set([x, y, z + 0.3, x2, y2, z2 + 0.3], q * 6);
+            }
+        }
+        M.cavPa.needsUpdate = true; M.rimPa.needsUpdate = true;
+    }
 
     function updateFace(t, dt, level) {
         const F = W.face, n = F.n, rest = F.rest, cur = F.cur, sc = F.scatter, col = F.col, st = F.stagger;
-        F.assembly = Math.min(1, F.assembly + dt * 0.5);
+        F.assembly = Math.min(1, F.assembly + dt * 0.42);
         const asm = F.assembly;
-        const open = aiSpeaking() ? clamp(level * 1.25, 0, 1) : 0;      // lips only move while the AI talks
+        const speaking = aiSpeaking();
+        const targetOpen = speaking ? clamp(0.12 + level * 1.0, 0, 1) : 0;      // lips only move while the AI talks
+        W.openSmooth += (targetOpen - W.openSmooth) * (targetOpen > W.openSmooth ? 0.55 : 0.3);
+        const open = W.openSmooth < 0.01 ? 0 : W.openSmooth;
         const ph = t % 4.6, blink = ph < 0.16 ? Math.sin((ph / 0.16) * Math.PI) : 0;
         const scanY = 110 - ((t * 38) % 250);
         const hot = clamp(level * 0.9, 0, 1);
@@ -346,13 +607,13 @@
         for (let j = 0, i = 0; j < n; j++, i += 3) {
             let x = rest[i], y = rest[i + 1], z = rest[i + 2];
 
-            if (open > 0.01) {                                 // jaw drop: lower lip + chin move, upper lip stays
-                const w = smooth(MOUTH_Y + 1.5, MOUTH_Y - 6, y);       // 0 above the lip line -> 1 on the jaw
+            if (open > 0.01) {                                 // jaw drop: lower lip + chin move, upper lip stays (weights come from the seam topology)
+                const w = F.jaw[j];
                 if (w > 0) {
                     const chin = clamp((MOUTH_Y - y) / (MOUTH_Y - CHIN_Y), 0, 1);
-                    const side = 1 - 0.55 * smooth(25, 66, Math.abs(x));
-                    y -= open * 13 * w * (0.75 + 0.25 * chin) * side;
-                    z += open * 2.2 * w * side;
+                    const side = 1 - 0.6 * smooth(12, 28, Math.abs(x));
+                    y -= open * 12 * w * (1 + 0.35 * chin) * side;
+                    z -= open * 1.2 * w * chin * side;
                 }
             }
             if (blink > 0.01) {                                // eyelids close toward the eye line
@@ -363,7 +624,7 @@
             }
             z += Math.sin(t * 1.5 + y * 0.05) * 0.6;           // idle shimmer
 
-            const p = easeOut(clamp(asm * 1.4 - st[j] * 0.4, 0, 1));
+            const p = easeOut(clamp(asm * 1.25 - st[j] * 0.25, 0, 1));
             cur[i] = sc[i] + (x - sc[i]) * p;
             cur[i + 1] = sc[i + 1] + (y - sc[i + 1]) * p;
             cur[i + 2] = sc[i + 2] + (z - sc[i + 2]) * p;
@@ -377,6 +638,9 @@
         }
         F.posAttr.needsUpdate = true;
         F.colAttr.needsUpdate = true;
+        F.ramp = smooth(0.62, 1.0, asm);                        // 0 while the vertices are still flying in, 1 when the face is complete
+        updateEyes(F, t, dt, level, blink, F.ramp);
+        updateMouth(F, open, F.ramp);
         F.group.rotation.y = Math.sin(t * 0.45) * 0.26;
         F.group.rotation.x = Math.sin(t * 0.33) * 0.05;
     }
@@ -489,23 +753,19 @@
         W.root.add(W.sphere.group);
         W.root.add(W.halo.pts);
 
+        W.faceFailed = false; W.shardFade = 0; W.openSmooth = 0;
         if (W.mode === 'face') {
+            // the face is shown directly: swirling dust first, which condenses into the face (no orb in between)
             W.shards = buildShards();
             W.root.add(W.shards.pts);
-            if (typeof THREE.GLTFLoader !== 'undefined') {
-                const myScene = W.scene;
-                new THREE.GLTFLoader().load(WIRE.glbUrl, (gltf) => {
-                    if (W.scene !== myScene) return;           // live mode was re-opened meanwhile
-                    try {
-                        W.face = buildFace(gltf);
-                        W.root.add(W.face.group);
-                    } catch (e) { console.warn('[NexuzWire] face build failed, showing orb:', e); }
-                }, undefined, (err) => {
-                    console.warn('[NexuzWire] could not load ' + WIRE.glbUrl + ' (put face.glb inside the static/ folder). Showing orb instead.', err);
-                });
-            } else {
-                console.warn('[NexuzWire] THREE.GLTFLoader missing, showing orb instead.');
-            }
+            const myScene = W.scene;
+            loadFaceModel((gltf) => {
+                if (W.scene !== myScene) return;           // live mode was re-opened meanwhile
+                W.face = buildFace(gltf);
+                W.root.add(W.face.group);
+            }, (err) => {
+                if (W.scene === myScene) { W.faceFailed = true; console.warn('[NexuzWire] showing the orb instead of the face:', err); }
+            });
         } else {
             W.shards = null;
         }
@@ -516,6 +776,7 @@
         }
         styleForMode();
         fitCamera();
+        if (WIRE.debug) window.__nexuzWire = W;
         W.ready = true;
     }
 
@@ -529,35 +790,35 @@
         W.last = t;
         updateLevel(t, dt);
 
-        const target = (W.mode === 'face' && W.face) ? 1 : 0;
-        W.mix += (target - W.mix) * Math.min(1, dt * 1.8);
-        const mix = W.mix, lvl = W.level;
+        const faceMode = W.mode === 'face';
+        const mix = faceMode ? 1 : 0, lvl = W.level;
+        W.mix = mix;
 
-        // orb (always built; fades out when the face takes over)
-        const so = 1 - mix;
-        W.sphere.group.visible = W.halo.pts.visible = so > 0.02;
-        if (so > 0.02) {
+        // orb: only in sphere mode (in face mode only if face.glb could not be loaded at all)
+        const showOrb = !faceMode || W.faceFailed;
+        W.sphere.group.visible = W.halo.pts.visible = showOrb;
+        if (showOrb) {
             updateSphere(t, lvl);
-            W.sphere.mat.opacity = (0.5 + 0.2 * lvl + 0.1) * so;
-            W.halo.mat.opacity = 0.9 * so;
-            W.sphere.group.scale.setScalar(1 + 0.25 * mix);
+            W.sphere.mat.opacity = 0.5 + 0.2 * lvl + 0.1;
+            W.halo.mat.opacity = 0.9;
         }
 
-        // face + shards
+        // face + shards (the shards/dust are visible from the very first frame)
+        if (W.shards && !W.faceFailed) {
+            W.shardFade = Math.min(1, W.shardFade + dt * 1.6);
+            W.shards.pts.visible = true;
+            updateShards(t, dt, lvl);
+            W.shards.mat.opacity = 0.85 * W.shardFade;
+        } else if (W.shards) {
+            W.shards.pts.visible = false;
+        }
         if (W.face) {
-            const vis = mix > 0.02;
-            W.face.group.visible = vis;
-            if (W.shards) W.shards.pts.visible = vis;
-            if (vis) {
-                updateFace(t, dt, lvl);
-                const a = easeOut(W.face.assembly);
-                W.face.lineMat.opacity = (0.35 + 0.65 * a) * mix;
-                W.face.fillMat.opacity = 0.88 * a * mix;
-                if (W.shards) {
-                    updateShards(t, dt, lvl);
-                    W.shards.mat.opacity = 0.85 * mix;
-                }
-            }
+            W.face.group.visible = true;
+            updateFace(t, dt, lvl);
+            const r = W.face.ramp;
+            W.face.lineMat.opacity = r;
+            W.face.fillMat.opacity = 0.88 * r;
+            W.face.dustMat.opacity = 0.9 * (1 - r) + 0.25;       // vertices glow as dust while assembling, faint nodes afterwards
         }
         W.renderer.render(W.scene, W.camera);
     }
@@ -576,6 +837,10 @@
         if (W.renderer) { try { W.renderer.dispose(); } catch (e) { /* ignore */ } W.renderer = null; }
         W.ready = false;
     }
+
+    // start downloading + parsing face.glb now (it is only ~70 KB) so the face is ready the moment Live mode opens
+    if (document.readyState === 'complete') preloadFace();
+    else window.addEventListener('load', preloadFace);
 
     // ---- re-point the two functions script.js already calls ----------------
     window.initThreeGlowVisualizer = function () {

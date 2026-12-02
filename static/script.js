@@ -14,6 +14,15 @@ let liveResponseTimer = null;
 let silenceTimer = null;
 let isUserSpeaking = false;
 let isRecognitionRunning = false;
+let isLiveThinking = false;        // the user has spoken and the AI answer is on its way - the mic must stay OFF meanwhile
+let liveRecSession = 0;            // id of the current recognition instance; events of older instances are ignored
+let liveRecFailures = 0;           // consecutive recognition errors (drives the restart back-off)
+let liveConversation = [];         // short memory of the current live call (used by the HTTP fallback)
+let liveAudioEl = null;            // the <audio> that is playing right now
+let liveSpeakToken = 0;            // a newer speakText() call (or closing Live mode) cancels the older one
+let liveSocketEverOpened = false;
+let previewAudioEl = null;
+const LIVE_SILENCE_MS = 1300;      // how long the user may pause before the sentence is sent
 
 let audioCtx = null;
 let analyser = null;
@@ -45,6 +54,14 @@ function escapeHtml(value) {
 }
 
 let messageIdCounter = 0;
+const CREATOR_EMAIL_FALLBACK = "chamathmanujaya76@gmail.com";
+function isCreatorUser() {
+    if (!currentUser) return false;
+    // the server decides (it follows the CREATOR_EMAIL secret); the e-mail comparison is only used for older saved logins
+    if (typeof currentUser.is_creator === "boolean") return currentUser.is_creator;
+    return String(currentUser.email || "").toLowerCase() === CREATOR_EMAIL_FALLBACK;
+}
+
 function nextMessageId() {
     // Date.now() alone is not unique (two bubbles created in the same millisecond got the same id,
     // so the AI reply could overwrite the user's own bubble)
@@ -126,7 +143,7 @@ function updateSidebarUserDisplay() {
         settingsGreeting.innerText = `Hi, ${currentUser.first_name || 'User'}!`;
     }
 
-    const isCreator = currentUser.email && currentUser.email.toLowerCase() === "chamathmanujaya76@gmail.com";
+    const isCreator = isCreatorUser();
 
     if (isCreator) {
         if (creatorBadgeElem) creatorBadgeElem.style.display = "inline-flex";
@@ -150,7 +167,7 @@ function updateSidebarUserDisplay() {
 
 async function loadMessagesAndUsersTab() {
     if (!currentUser || !currentUser.email) return;
-    const isCreator = currentUser.email.toLowerCase() === "chamathmanujaya76@gmail.com";
+    const isCreator = isCreatorUser();
     const container = document.getElementById("messagesFeedbackContainer");
     if (!container) return;
 
@@ -332,7 +349,7 @@ async function sendUserFeedbackAction() {
 }
 
 async function fetchCreatorMetrics() {
-    if (!currentUser || currentUser.email.toLowerCase() !== "chamathmanujaya76@gmail.com") return;
+    if (!isCreatorUser()) return;
 
     try {
         const res = await fetch(`/api/admin/metrics/${encodeURIComponent(currentUser.email)}`);
@@ -479,7 +496,7 @@ async function loadDatabaseInspector() {
 }
 
 async function runAutoDebugCheck() {
-    if (!currentUser || currentUser.email.toLowerCase() !== "chamathmanujaya76@gmail.com") return;
+    if (!isCreatorUser()) return;
     
     const errorBox = document.getElementById("systemErrorsLogBox");
     const errorText = errorBox ? errorBox.innerText : "No errors.";
@@ -648,8 +665,15 @@ function openSettingsModal() {
             displayTypeSelect.value = currentUser.display_type || "sphere";
         }
         
+        const voiceStyleSelect = document.getElementById("voiceStyleSelect");
+        if (voiceStyleSelect) {
+            voiceStyleSelect.value = currentUser.voice_style || "nova";
+        }
+        bindVoicePreview();
+
         const preview = document.getElementById("settingsAvatarPreview");
         const defaultIcon = document.getElementById("settingsDefaultAvatarIcon");
+        delete preview.dataset.base64;     // an avatar chosen earlier but never saved must not be uploaded by the next save
         
         if (currentUser.profile_pic) {
             preview.src = currentUser.profile_pic;
@@ -722,6 +746,7 @@ async function saveSettings(e) {
     const newPassword = document.getElementById("setPassword").value.trim();
     const voicePref = document.getElementById("voiceSelect") ? document.getElementById("voiceSelect").value : "male";
     const displayType = document.getElementById("displayTypeSelect") ? document.getElementById("displayTypeSelect").value : "sphere";
+    const voiceStyle = document.getElementById("voiceStyleSelect") ? document.getElementById("voiceStyleSelect").value : "nova";
     const preview = document.getElementById("settingsAvatarPreview");
     const newPic = preview.dataset.base64 || currentUser.profile_pic || "";
 
@@ -738,6 +763,7 @@ async function saveSettings(e) {
                 purpose: newPurpose,
                 password: newPassword,
                 voice_preference: voicePref,
+                voice_style: voiceStyle,
                 display_type: displayType,
                 profile_pic: newPic
             })
@@ -752,8 +778,10 @@ async function saveSettings(e) {
             currentUser.country = newCountry;
             currentUser.purpose = newPurpose;
             currentUser.voice_preference = voicePref;
+            currentUser.voice_style = voiceStyle;
             currentUser.display_type = displayType;
             currentUser.profile_pic = newPic;
+            delete preview.dataset.base64;
 
             localStorage.setItem("nexuz_user_data", JSON.stringify(currentUser));
             updateSidebarUserDisplay();
@@ -1047,7 +1075,14 @@ async function sendMessage(presetMessage = null) {
 
     if (autoSendTimer) clearTimeout(autoSendTimer);
 
-    const loadingHtml = `<div class="nova-star-loader"><i class="fa-solid fa-sparkles"></i></div>`;
+    const loadingHtml = `<div class="nova-star-loader" role="status" aria-label="Nexuz සිතමින් පවතී">
+        <svg class="nova-star-svg" viewBox="0 0 48 48" width="34" height="34" aria-hidden="true">
+            <defs><linearGradient id="novaStarGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#a855f7"/><stop offset="1" stop-color="#3b82f6"/></linearGradient></defs>
+            <path class="nova-star-big" fill="url(#novaStarGrad)" d="M24 2C25.6 15.5 32.5 22.4 46 24C32.5 25.6 25.6 32.5 24 46C22.4 32.5 15.5 25.6 2 24C15.5 22.4 22.4 15.5 24 2Z"/>
+            <path class="nova-star-small" fill="url(#novaStarGrad)" d="M38 3C38.6 7.6 40.4 9.4 45 10C40.4 10.6 38.6 12.4 38 17C37.4 12.4 35.6 10.6 31 10C35.6 9.4 37.4 7.6 38 3Z"/>
+        </svg>
+        <span class="nova-star-label">Nexuz සිතමින් පවතී...</span>
+    </div>`;
     const loadingId = appendMessage(loadingHtml, "bot-msg", [], true);
 
     try {
@@ -1347,6 +1382,11 @@ function visualizeAudio() {
 function openLiveVoiceMode() {
     isLiveVoiceActive = true;
     isRecognitionRunning = false;
+    isLiveThinking = false;
+    liveRecFailures = 0;
+    liveConversation = [];
+    liveSocketEverOpened = false;
+    liveSocketRetryCount = 0;
     document.getElementById("liveVoiceOverlay").classList.add("active");
 
     const displayType = (currentUser && currentUser.display_type) ? currentUser.display_type : "sphere";
@@ -1398,6 +1438,7 @@ function connectLiveWebSocket() {
         socket.onopen = () => {
             console.log("Connected to Nexuz Live WebSocket");
             liveSocketRetryCount = 0;
+            liveSocketEverOpened = true;
             // hosts / proxies drop idle sockets - the server answers ping with pong to keep the line alive
             liveSocketPingTimer = setInterval(() => {
                 if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "ping" }));
@@ -1416,7 +1457,8 @@ function connectLiveWebSocket() {
                     clearTimeout(liveResponseTimer);
                     liveResponseTimer = null;
                 }
-                if (!isLiveVoiceActive) return;
+                // an answer that arrives after the user closed Live mode, or after we already gave up waiting, is ignored
+                if (!isLiveVoiceActive || !isLiveThinking) return;
 
                 const reply = data.reply || "සමාවන්න, තේරුණේ නැත.";
                 const statusText = document.getElementById("liveVoiceStatus");
@@ -1424,7 +1466,7 @@ function connectLiveWebSocket() {
                 
                 speakText(reply, () => {
                     if (isLiveVoiceActive) {
-                        setTimeout(startLiveListening, 800);
+                        setTimeout(startLiveListening, 500);
                     }
                 });
             }
@@ -1437,8 +1479,10 @@ function connectLiveWebSocket() {
                 liveSocketPingTimer = null;
             }
             if (liveSocket === socket) liveSocket = null;
-            // unexpected drop while Live mode is open: reconnect (a few tries); until then /api/chat is used automatically
-            if (isLiveVoiceActive && liveSocketRetryCount < 5) {
+            // Hosts without WebSocket support (e.g. a serverless plan) never open the socket: stop after 2 tries, /api/chat is used instead.
+            // After a real connection that dropped: reconnect (a few tries).
+            const maxRetries = liveSocketEverOpened ? 5 : 2;
+            if (isLiveVoiceActive && liveSocketRetryCount < maxRetries) {
                 liveSocketRetryCount += 1;
                 setTimeout(() => {
                     if (isLiveVoiceActive && !liveSocket) connectLiveWebSocket();
@@ -1454,6 +1498,10 @@ function closeLiveVoiceMode() {
     isLiveVoiceActive = false;
     isAiSpeaking = false;
     isRecognitionRunning = false;
+    isLiveThinking = false;
+    liveRecSession += 1;            // late events of the old recognition instance are ignored from now on
+    liveSpeakToken += 1;            // cancels a speakText() that is still running
+    stopLiveAudio();                // the AI voice must stop immediately when Live mode is closed
 
     if (recognition) {
         try { 
@@ -1519,12 +1567,137 @@ function cleanTextForSpeech(text) {
         .trim();
 }
 
+function stopLiveAudio() {
+    if (liveAudioEl) {
+        const audio = liveAudioEl;
+        liveAudioEl = null;
+        try {
+            audio.pause();
+            audio.dispatchEvent(new Event("ended"));   // lets the pending playTtsBlob() promise finish
+        } catch (e) {}
+    }
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+}
+
+function splitSpeechChunks(text) {
+    // Long answers are spoken sentence by sentence: the first (short) chunk starts playing while the next ones are still being generated.
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    if (!clean) return [];
+    const sentences = clean.match(/[^.!?।\n]+[.!?।]*/g) || [clean];
+    const chunks = [];
+    let current = "";
+    sentences.forEach((sentence) => {
+        const part = sentence.trim();
+        if (!part) return;
+        const limit = chunks.length === 0 ? 110 : 220;
+        if (current && (current + " " + part).length > limit) {
+            chunks.push(current);
+            current = part;
+        } else {
+            current = current ? current + " " + part : part;
+        }
+    });
+    if (current) chunks.push(current);
+    const result = [];
+    chunks.forEach((c) => {
+        if (c.length <= 400) { result.push(c); return; }
+        (c.match(/.{1,380}(\s|$)/g) || [c]).forEach((piece) => { if (piece.trim()) result.push(piece.trim()); });
+    });
+    return result;
+}
+
+function currentVoiceGender() {
+    return (currentUser && currentUser.voice_preference === "female") ? "female" : "male";
+}
+
+async function fetchTtsBlob(text, genderOverride, styleOverride) {
+    const response = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            text: text,
+            voice: genderOverride || currentVoiceGender(),
+            style: styleOverride || (currentUser && currentUser.voice_style) || "nova"
+        })
+    });
+    if (!response.ok) throw new Error("TTS generation failed");
+    return await response.blob();
+}
+
+function playTtsBlob(blob) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        liveAudioEl = audio;
+        const done = (err) => {
+            URL.revokeObjectURL(url);
+            if (liveAudioEl === audio) liveAudioEl = null;
+            if (err) reject(err); else resolve();
+        };
+        audio.onended = () => done();
+        audio.onerror = () => done(new Error("audio playback error"));
+        isAiSpeaking = true;
+        audio.play().catch((err) => done(err));
+    });
+}
+
+function pickBrowserVoice(gender) {
+    // Web Speech API has no gender field: choose a Sinhala voice if the browser has one, otherwise guess by voice name
+    if (!('speechSynthesis' in window)) return null;
+    const voices = window.speechSynthesis.getVoices() || [];
+    if (!voices.length) return null;
+    const sinhala = voices.filter((v) => /^si/i.test(v.lang));
+    const pool = sinhala.length ? sinhala : voices;
+    const femaleName = /female|woman|zira|samantha|susan|hazel|heera|aria|jenny|karen|fiona|moira|tessa|victoria|thilini/i;
+    const maleName = /\bmale\b|\bman\b|david|mark|daniel|george|alex|ravi|guy|fred|tom|oliver|sameera/i;
+    const wanted = gender === "female" ? femaleName : maleName;
+    const other = gender === "female" ? maleName : femaleName;
+    return pool.find((v) => wanted.test(v.name) && !other.test(v.name)) || pool.find((v) => !other.test(v.name)) || pool[0];
+}
+
+function speakWithBrowserVoice(text, onDone, genderOverride) {
+    if (!text || !('speechSynthesis' in window)) {
+        if (onDone) onDone();
+        return;
+    }
+    window.speechSynthesis.cancel();
+    const gender = genderOverride || currentVoiceGender();
+    const utterance = new SpeechSynthesisUtterance(text);
+    const voice = pickBrowserVoice(gender);
+    if (voice) {
+        utterance.voice = voice;
+        utterance.lang = voice.lang;
+    } else {
+        utterance.lang = "si-LK";
+    }
+    utterance.pitch = gender === "female" ? 1.25 : 0.8;     // a clear difference even when the voice itself has no gender
+    utterance.rate = 1.0;
+
+    let finished = false;
+    const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearInterval(watchdog);
+        if (onDone) onDone();
+    };
+    utterance.onend = finish;
+    utterance.onerror = finish;
+    // some browsers never fire onend for languages they cannot speak
+    const startedAt = Date.now();
+    const watchdog = setInterval(() => {
+        if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending && Date.now() - startedAt > 1200) finish();
+    }, 600);
+    isAiSpeaking = true;
+    window.speechSynthesis.speak(utterance);
+}
+
 async function speakText(text, onCompleteCallback = null) {
     if (!text || !text.trim()) {
         if (onCompleteCallback) onCompleteCallback();
         return;
     }
 
+    stopLiveAudio();
     if (recognition) {
         try {
             recognition.onresult = null;
@@ -1534,64 +1707,82 @@ async function speakText(text, onCompleteCallback = null) {
         } catch(e){}
         recognition = null;
     }
+    liveRecSession += 1;
     isRecognitionRunning = false;
-    isAiSpeaking = true;
+    isLiveThinking = true;            // from now until the voice has finished the mic stays closed
 
+    const myToken = ++liveSpeakToken;
     const cleanedText = cleanTextForSpeech(text);
-    const selectedGender = (currentUser && currentUser.voice_preference) ? currentUser.voice_preference : "male";
+    const chunks = splitSpeechChunks(cleanedText);
+    const finish = () => {
+        if (myToken !== liveSpeakToken) return;
+        isAiSpeaking = false;
+        isLiveThinking = false;
+        if (onCompleteCallback) onCompleteCallback();
+    };
 
+    let index = 0;
     try {
-        const response = await fetch("/api/tts", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: cleanedText, voice: selectedGender })
-        });
-
-        if (!response.ok) throw new Error("TTS generation failed");
-
-        const blob = await response.blob();
-        if (!isLiveVoiceActive) {
-            // Live mode was closed while the voice was being generated - stay silent
-            isAiSpeaking = false;
-            return;
+        let nextBlob = fetchTtsBlob(chunks[0]);
+        nextBlob.catch(() => {});
+        for (index = 0; index < chunks.length; index++) {
+            const blob = await nextBlob;
+            if (myToken !== liveSpeakToken || !isLiveVoiceActive) {
+                // Live mode was closed (or a newer answer started) while the voice was being generated - stay silent
+                if (myToken === liveSpeakToken) isAiSpeaking = false;
+                return;
+            }
+            if (index + 1 < chunks.length) {
+                nextBlob = fetchTtsBlob(chunks[index + 1]);      // generate the next sentence while this one plays
+                nextBlob.catch(() => {});
+            }
+            await playTtsBlob(blob);
+            if (myToken !== liveSpeakToken || !isLiveVoiceActive) return;
         }
-        const audioUrl = URL.createObjectURL(blob);
-        const audio = new Audio(audioUrl);
-
-        audio.onended = () => {
-            URL.revokeObjectURL(audioUrl);
-            isAiSpeaking = false;
-            if (onCompleteCallback) onCompleteCallback();
-        };
-
-        audio.onerror = () => {
-            URL.revokeObjectURL(audioUrl);
-            isAiSpeaking = false;
-            if (onCompleteCallback) onCompleteCallback();
-        };
-
-        await audio.play();
+        finish();
     } catch (e) {
-        console.error("Edge TTS playback error, falling back to Web Speech API:", e);
-        if ('speechSynthesis' in window) {
-            window.speechSynthesis.cancel();
-            const utterance = new SpeechSynthesisUtterance(cleanedText);
-            utterance.rate = 1.0;
-            utterance.lang = "si-LK";
-            utterance.onend = utterance.onerror = () => {
-                isAiSpeaking = false;
-                if (onCompleteCallback) onCompleteCallback();
-            };
-            window.speechSynthesis.speak(utterance);
-        } else {
-            isAiSpeaking = false;
-            if (onCompleteCallback) onCompleteCallback();
-        }
+        console.error("Edge TTS playback error, falling back to the browser voice:", e);
+        if (myToken !== liveSpeakToken || !isLiveVoiceActive) return;
+        const rest = chunks.slice(index).join(" ");
+        speakWithBrowserVoice(rest || cleanedText, finish);
     }
 }
 
+async function playPreviewVoice() {
+    // Settings: hearing the chosen voice immediately proves that Male / Female really switch
+    const gender = (document.getElementById("voiceSelect") && document.getElementById("voiceSelect").value === "female") ? "female" : "male";
+    const style = document.getElementById("voiceStyleSelect") ? document.getElementById("voiceStyleSelect").value : "nova";
+    const sample = "ආයුබෝවන්, මම නෙක්සස්. මෙය මගේ කටහඬයි.";
+    if (previewAudioEl) {
+        try { previewAudioEl.pause(); } catch (e) {}
+        previewAudioEl = null;
+    }
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    try {
+        const blob = await fetchTtsBlob(sample, gender, style);
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        previewAudioEl = audio;
+        audio.onended = () => { URL.revokeObjectURL(url); if (previewAudioEl === audio) previewAudioEl = null; };
+        await audio.play();
+    } catch (e) {
+        speakWithBrowserVoice(sample, null, gender);
+    }
+}
+
+function bindVoicePreview() {
+    ["voiceSelect", "voiceStyleSelect"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el && !el.dataset.previewBound) {
+            el.dataset.previewBound = "1";
+            el.addEventListener("change", playPreviewVoice);
+        }
+    });
+}
+
 function startLiveListening() {
-    if (!isLiveVoiceActive || isRecognitionRunning) return;
+    // never listen while the AI is thinking / speaking (this overlap made the mic switch on and off repeatedly)
+    if (!isLiveVoiceActive || isRecognitionRunning || isAiSpeaking || isLiveThinking) return;
 
     if (!SpeechRecognition) {
         const unsupportedStatus = document.getElementById("liveVoiceStatus");
@@ -1623,68 +1814,89 @@ function startLiveListening() {
         recognition = null;
     }
 
+    const session = ++liveRecSession;
     try {
+        const rec = new SpeechRecognition();
+        recognition = rec;
         isRecognitionRunning = true;
-        recognition = new SpeechRecognition();
-        recognition.lang = "si-LK";
-        recognition.interimResults = true;
-        recognition.continuous = false;
+        const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+        rec.lang = "si-LK";
+        rec.interimResults = true;
+        rec.continuous = !mobile;    // desktop: one long session (no mic flicker); phones keep the one-phrase mode
+        let lastText = "";
 
-        recognition.start();
+        const finishUtterance = (text) => {
+            if (session !== liveRecSession) return;
+            liveRecSession += 1;                      // the remaining events of this instance (onend / onerror) are now ignored
+            isRecognitionRunning = false;
+            if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
+            try { rec.abort(); } catch (err) {}
+            if (recognition === rec) recognition = null;
+            processLiveVoiceInput(text);
+        };
 
-        recognition.onresult = (e) => {
+        rec.onresult = (e) => {
+            if (session !== liveRecSession) return;
+            liveRecFailures = 0;
             let text = "";
-            for (let i = e.resultIndex; i < e.results.length; i++) {
+            for (let i = 0; i < e.results.length; i++) {
                 text += e.results[i][0].transcript;
             }
+            text = text.trim();
+            lastText = text;
             if (transcriptText) transcriptText.innerText = text;
 
             if (silenceTimer) clearTimeout(silenceTimer);
             silenceTimer = setTimeout(() => {
-                if (text.trim().length > 0 && isLiveVoiceActive && isRecognitionRunning) {
-                    isRecognitionRunning = false;
-                    try { recognition.abort(); } catch(err){}
-                    recognition = null;
-                    processLiveVoiceInput(text);
-                }
-            }, 1000);
+                silenceTimer = null;
+                if (text.length > 0 && isLiveVoiceActive) finishUtterance(text);
+            }, LIVE_SILENCE_MS);
 
-            if (e.results[0].isFinal) {
-                if (silenceTimer) clearTimeout(silenceTimer);
-                isRecognitionRunning = false;
-                try { recognition.abort(); } catch(err){}
-                recognition = null;
-                processLiveVoiceInput(text);
-            }
+            const lastResult = e.results[e.results.length - 1];
+            if (lastResult && lastResult.isFinal && text.length > 0) finishUtterance(text);
         };
 
-        recognition.onerror = (e) => {
+        rec.onerror = (e) => {
+            if (session !== liveRecSession) return;
             console.log("Speech recognition error:", e.error);
-            isRecognitionRunning = false;
-            if (recognition) {
-                try { recognition.abort(); } catch(err){}
+            if (e.error === "aborted") return;
+            if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+                isRecognitionRunning = false;
                 recognition = null;
-            }
-            if (isLiveVoiceActive && !isAiSpeaking && e.error !== 'not-allowed' && e.error !== 'aborted') {
-                setTimeout(startLiveListening, 1500);
-            } else if (e.error === 'not-allowed') {
+                liveRecSession += 1;
                 if (statusText) statusText.innerText = "මයික්‍රෆෝන අවසරය ලබා දෙන්න.";
+                return;
             }
+            if (e.error !== "no-speech") liveRecFailures += 1;     // onend follows and restarts with a back-off
         };
 
-        recognition.onend = () => {
+        rec.onend = () => {
+            if (session !== liveRecSession) return;
+            liveRecSession += 1;
             isRecognitionRunning = false;
-            recognition = null;
-            if (isLiveVoiceActive && !isAiSpeaking && transcriptText && !transcriptText.innerText.trim()) {
-                setTimeout(startLiveListening, 1000);
+            if (recognition === rec) recognition = null;
+            if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
+            if (!isLiveVoiceActive || isAiSpeaking || isLiveThinking) return;
+            if (lastText) {                          // the browser stopped by itself but a sentence was captured - do not lose it
+                processLiveVoiceInput(lastText);
+                return;
             }
+            if (liveRecFailures >= 6) {
+                if (statusText) statusText.innerText = "සවන්දීමේ සේවාව දැන් ක්‍රියා නොකරයි. Mic බොත්තම එබීමෙන් නැවත උත්සාහ කරන්න.";
+                return;
+            }
+            const delay = liveRecFailures > 0 ? Math.min(600 * Math.pow(2, liveRecFailures - 1), 6000) : 250;
+            setTimeout(startLiveListening, delay);
         };
+
+        rec.start();
     } catch (err) {
         console.log("Speech recognition start error:", err);
         isRecognitionRunning = false;
         recognition = null;
-        if (isLiveVoiceActive && !isAiSpeaking) {
-            setTimeout(startLiveListening, 2000);
+        liveRecFailures += 1;
+        if (isLiveVoiceActive && !isAiSpeaking && !isLiveThinking && liveRecFailures < 6) {
+            setTimeout(startLiveListening, 800 * liveRecFailures);
         }
     }
 }
@@ -1694,7 +1906,9 @@ async function processLiveVoiceInput(userText) {
         if (isLiveVoiceActive) setTimeout(startLiveListening, 500);
         return;
     }
+    if (isLiveThinking) return;      // a question is already being answered
 
+    isLiveThinking = true;
     const statusText = document.getElementById("liveVoiceStatus");
     const transcriptText = document.getElementById("liveTranscript");
     if (statusText) statusText.innerText = "Nexuz සිතමින් පවතී...";
@@ -1715,13 +1929,15 @@ async function processLiveVoiceInput(userText) {
         if (liveResponseTimer) clearTimeout(liveResponseTimer);
         liveResponseTimer = setTimeout(() => {
             liveResponseTimer = null;
-            if (isLiveVoiceActive && !isAiSpeaking) {
+            if (isLiveVoiceActive && isLiveThinking && !isAiSpeaking) {
+                isLiveThinking = false;
                 if (statusText) statusText.innerText = "පිළිතුරක් ලැබුණේ නැත. නැවත උත්සාහ කරන්න...";
                 setTimeout(startLiveListening, 800);
             }
         }, 60000);
     } else {
         try {
+            // HTTP fallback (no WebSocket): short spoken-style answer, no web search, short memory of this call
             const res = await fetch("/api/chat", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -1731,24 +1947,34 @@ async function processLiveVoiceInput(userText) {
                     full_name: currentUser ? (currentUser.full_name || `${currentUser.first_name || ''} ${currentUser.last_name || ''}`.trim()) : "User",
                     email: userEmail,
                     message: userText,
-                    enable_search: true,
+                    enable_search: false,
+                    live: true,
                     session_id: activeSessionId,
-                    history: conversationHistory
+                    history: liveConversation.slice(-6)
                 })
             });
 
             const data = await res.json();
             if (!isLiveVoiceActive) return;
-            const reply = data.reply || "සමාවන්න, මට එය තේරුණේ නැත.";
+            let reply;
+            if (data && data.success === false) {
+                reply = "සමාවන්න, මට දැන් පිළිතුරක් දෙන්න බැහැ. කරුණාකර නැවත උත්සාහ කරන්න.";
+            } else {
+                reply = (data && data.reply) || "සමාවන්න, මට එය තේරුණේ නැත.";
+                liveConversation.push({ role: "user", content: userText });
+                liveConversation.push({ role: "assistant", content: reply });
+                if (liveConversation.length > 12) liveConversation = liveConversation.slice(-12);
+            }
 
             if (statusText) statusText.innerText = reply;
             speakText(reply, () => {
                 if (isLiveVoiceActive) {
-                    setTimeout(startLiveListening, 800);
+                    setTimeout(startLiveListening, 500);
                 }
             });
 
         } catch (err) {
+            isLiveThinking = false;
             if (statusText) statusText.innerText = "සන්නිවේදන දෝෂයක් සිදු විය.";
             setTimeout(startLiveListening, 2000);
         }
@@ -1760,6 +1986,8 @@ function toggleLiveMic() {
     if (btn && btn.classList.contains("active")) {
         btn.classList.remove("active");
         isRecognitionRunning = false;
+        liveRecSession += 1;
+        if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
         if (recognition) {
             try { 
                 recognition.onresult = null;
@@ -1772,6 +2000,7 @@ function toggleLiveMic() {
         document.getElementById("liveVoiceStatus").innerText = "Mic අක්‍රියයි";
     } else if (btn) {
         btn.classList.add("active");
+        liveRecFailures = 0;
         startLiveListening();
     }
 }

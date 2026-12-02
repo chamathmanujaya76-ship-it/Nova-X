@@ -1546,3 +1546,59 @@ input:checked + .slider:before {
         display: block;
     }
 }
+
+/* =========================================================================
+   NEXUZ STAR LOADER - shown inside the bot bubble until the AI reply arrives
+   (the old <i class="fa-sparkles"> is a Font Awesome PRO icon and never rendered)
+   The existing starPulseGlow animation now runs on the star only; the text beside it stays still.
+   ========================================================================= */
+.nova-star-loader {
+    animation: none;
+    justify-content: flex-start;
+    gap: 12px;
+    padding: 6px 4px;
+    font-size: 14px;
+}
+
+.nova-star-svg {
+    flex: 0 0 auto;
+    animation: starPulseGlow 1.6s infinite ease-in-out;
+}
+
+.nova-star-big {
+    transform-origin: 24px 24px;
+    animation: novaStarBreath 1.4s ease-in-out infinite;
+}
+
+.nova-star-small {
+    transform-origin: 38px 10px;
+    animation: novaStarTwinkle 1.1s ease-in-out infinite;
+}
+
+.nova-star-label {
+    font-size: 13px;
+    letter-spacing: 0.3px;
+    color: #c4b5fd;
+    animation: novaStarLabel 1.6s ease-in-out infinite;
+}
+
+@keyframes novaStarBreath {
+    0%, 100% { transform: scale(0.82); opacity: 0.85; }
+    50% { transform: scale(1.08); opacity: 1; }
+}
+
+@keyframes novaStarTwinkle {
+    0%, 100% { transform: scale(0.4); opacity: 0.25; }
+    50% { transform: scale(1.15); opacity: 1; }
+}
+
+@keyframes novaStarLabel {
+    0%, 100% { opacity: 0.55; }
+    50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .nova-star-svg, .nova-star-big, .nova-star-small, .nova-star-label {
+        animation-duration: 6s;
+    }
+}

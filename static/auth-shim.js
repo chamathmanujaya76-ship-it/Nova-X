@@ -61,6 +61,7 @@
                 try {
                     if (!sessionStorage.getItem('nexuz_401_reload')) {
                         sessionStorage.setItem('nexuz_401_reload', '1');
+                        sessionStorage.setItem('nexuz_session_expired', '1');      // shown as a notice after the reload
                         window.location.reload();
                     }
                 } catch (e) { /* ignore */ }
@@ -69,6 +70,23 @@
         return res;
     };
     try { sessionStorage.removeItem('nexuz_401_reload'); } catch (e) { /* ignore */ }
+
+    // --- after an expired / invalid session the login screen returns: explain it (once) instead of looking like a random logout ---
+    try {
+        if (sessionStorage.getItem('nexuz_session_expired')) {
+            sessionStorage.removeItem('nexuz_session_expired');
+            const showNotice = () => {
+                const note = document.createElement('div');
+                note.textContent = 'ඔබේ session එක අවසන් වී ඇත. කරුණාකර නැවත Login වන්න.';
+                note.setAttribute('role', 'status');
+                note.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:99999;background:#1b0b3a;color:#fff;' +
+                    'border:1px solid #7B00FF;border-radius:12px;padding:10px 18px;font:600 13px sans-serif;box-shadow:0 0 18px rgba(123,0,255,.6);';
+                document.body.appendChild(note);
+                setTimeout(() => note.remove(), 6000);
+            };
+            if (document.body) showNotice(); else document.addEventListener('DOMContentLoaded', showNotice);
+        }
+    } catch (e) { /* ignore */ }
 
     // --- WebSocket wrapper (browsers cannot set headers on WebSocket, so the token goes in the query string) ---
     const OrigWS = window.WebSocket;
